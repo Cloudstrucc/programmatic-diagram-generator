@@ -10,6 +10,8 @@ const QueueManager = require('./services/queueManager');
 // const DrawioTemplateEngine = require('./services/drawioTemplates'); // Not needed for Python diagrams
 const { authenticate, rateLimit, authenticateServiceAccount } = require('./middleware/auth');
 const diagramRoutes = require('./routes/diagram');
+const adminRoutes = require('./routes/admin');
+const GenerationWindow = require('./services/generationWindow');
 // const PythonDiagramGenerator = require('./services/pythonDiagramGenerator'); // Not needed - using Python script directly
 
 // ============================================================================
@@ -99,12 +101,27 @@ class DiagramAPIServer {
 
     // Initialize queue manager
     this.queueManager = new QueueManager(this.db, this.usageTracker);
-    
+
+    // Business-hours generation window (protects the day-to-day site).
+    if (config.generation && config.generation.enabled) {
+      this.generationWindow = new GenerationWindow(this.db, config.generation);
+      this.queueManager.setGenerationWindow(this.generationWindow);
+      this.app.locals.generationWindow = this.generationWindow;
+      const status = await this.generationWindow.getStatus();
+      console.log(`✓ Generation window enabled — business ${status.businessWindow} ${status.timezone}`);
+      console.log(`  Now ${status.localTime} · processing ${status.processingAllowed ? 'ALLOWED' : 'PAUSED'}`);
+    } else {
+      console.log('• Generation window disabled (GENERATION_WINDOW_ENABLED=false) — running 24/7');
+    }
+
     // Set up queue event listeners
     this.setupQueueEventListeners();
 
-    // Restore queue from database
+    // Restore queue from database (re-loads any requests deferred before a restart)
     await this.queueManager.restoreQueue();
+
+    // Poll the window so deferred work drains automatically when it opens overnight.
+    if (this.generationWindow) this.queueManager.startScheduler(60000);
     console.log('✓ Queue manager initialized');
 
     // Initialize draw.io template engine (commented out - not needed for Python diagrams)
@@ -231,6 +248,7 @@ class DiagramAPIServer {
     //   diagramRoutes
     // );
     this.app.use('/api/diagram', diagramRoutes);
+    this.app.use('/api/admin', adminRoutes);
     // 404 handler
     this.app.use((req, res) => {
       res.status(404).json({
@@ -363,6 +381,7 @@ class DiagramAPIServer {
     console.log('\nShutting down gracefully...');
 
     // Stop processing new requests
+    this.queueManager.stopScheduler();
     this.queueManager.stopProcessing();
 
     // Close WebSocket connections

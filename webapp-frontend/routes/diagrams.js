@@ -133,12 +133,12 @@ router.get('/generator', ensureAuthenticated, async (req, res) => {
 router.post('/generate', async (req, res) => {
     try {
         const { title, prompt, format, style, quality, drawioNative } = req.body;
-        
+
         console.log('🐛 Received request:', { title, format, style, quality, drawioNative });
-        
-        // Generate request ID
+
+        // Local id for our own record (kept for backward compatibility with older links)
         const requestId = uuidv4();
-        
+
         // Create initial diagram record
         const diagram = new Diagram({
             user: req.user._id,
@@ -149,68 +149,105 @@ router.post('/generate', async (req, res) => {
             style,
             quality,
             status: 'generating',
-            requestId: requestId
+            progress: 0,
+            requestId
         });
-        
+
         await diagram.save();
         console.log('✅ Created diagram with ID:', diagram._id);
-        
-        // Start async generation (don't wait for it)
-        generateDiagramAsync(diagram._id, requestId, { prompt, format, style, quality, drawioNative });
-        
-        // Return immediately
-        res.json({ 
-            success: true, 
-            diagramId: diagram._id,
-            requestId: requestId 
+
+        // Enqueue on the diagram API. This returns quickly (the API is async + queued); the
+        // heavy work runs in the API's queue. We record the API's request id and then let the
+        // status endpoint reconcile results back into this record (works for overnight runs too).
+        let api;
+        try {
+            api = await callPythonAPI({ prompt, format, style, quality, drawioNative, requestId });
+        } catch (error) {
+            console.error('❌ Enqueue failed:', error.message);
+            await Diagram.findByIdAndUpdate(diagram._id, { status: 'failed', error: error.message });
+            return res.status(502).json({ success: false, message: error.message });
+        }
+
+        const deferred = !!(api.deferred || api.status === 'deferred');
+        await Diagram.findByIdAndUpdate(diagram._id, {
+            apiRequestId: api.requestId || null,
+            status: deferred ? 'deferred' : 'generating',
+            statusMessage: deferred ? (api.message || 'Queued — generation runs after business hours.') : null
         });
-        
+
+        console.log(deferred
+            ? `⏸️  Deferred (business hours): ${api.message}`
+            : `▶️  Queued on API as ${api.requestId}`);
+
+        res.json({
+            success: true,
+            diagramId: diagram._id,
+            requestId: api.requestId || requestId,
+            status: deferred ? 'deferred' : 'generating',
+            deferred,
+            message: deferred ? api.message : null
+        });
+
     } catch (error) {
         console.error('❌ Error:', error);
         res.status(500).json({ success: false, message: error.message });
     }
 });
 
-// Separate async function for generation
-async function generateDiagramAsync(diagramId, requestId, options) {
+// Fetch a request's status from the diagram API (no auth required on that endpoint;
+// service key is sent for consistency).
+async function callPythonAPIStatus(apiRequestId) {
+    const apiUrl = process.env.API_URL || 'https://api-cloudstrucc-unique.azurewebsites.net';
+    const serviceKey = process.env.SERVICE_ACCOUNT_KEY;
+    const resp = await fetch(`${apiUrl}/api/diagram/status/${apiRequestId}`, {
+        method: 'GET',
+        headers: serviceKey ? { 'X-Service-Key': serviceKey } : {}
+    });
+    if (resp.status === 404) return null;
+    if (!resp.ok) throw new Error(`API status ${resp.status}`);
+    return resp.json();
+}
+
+// Reconcile a not-yet-terminal diagram against the API's queue record, persisting any
+// completed / failed / progress state back into our Diagram document.
+async function reconcileDiagram(diagram) {
+    if (!diagram || !diagram.apiRequestId) return diagram;
+    if (diagram.status === 'completed' || diagram.status === 'failed') return diagram;
+
+    let apiStatus;
     try {
-        console.log('🎨 Starting generation for:', diagramId);
-        
-        // Call Python API - THIS is where apiResponse is defined
-        const apiResponse = await callPythonAPI({
-            prompt: options.prompt,
-            format: options.format,
-            style: options.style,
-            quality: options.quality,
-            drawioNative: options.drawioNative,  // Pass this!
-            requestId: requestId
-        });
-        
-        console.log('🐛 API Response received');
-        console.log('   - Has imageData:', !!apiResponse.imageData);
-        console.log('   - Has drawioXml:', !!apiResponse.drawioXml);
-        console.log('   - drawioXml length:', apiResponse.drawioXml?.length || 0);
-        
-        // Update diagram with results
-        await Diagram.findByIdAndUpdate(diagramId, {
-            imageData: apiResponse.imageData,
-            drawioXml: apiResponse.drawioXml,  // ⚠️ CRITICAL LINE
-            svgData: apiResponse.svgData,
-            code: apiResponse.code,
-            status: 'completed'
-        });
-        
-        console.log('✅ Diagram updated successfully');
-        
-    } catch (error) {
-        console.error('❌ Generation failed:', error);
-        
-        // Update diagram with error
-        await Diagram.findByIdAndUpdate(diagramId, {
-            status: 'failed',
-            error: error.message
-        });
+        apiStatus = await callPythonAPIStatus(diagram.apiRequestId);
+    } catch (err) {
+        console.log('   ⚠️ API status fetch failed (will retry next poll):', err.message);
+        return diagram;
     }
+    if (!apiStatus) return diagram; // not persisted on the API yet
+
+    if (apiStatus.status === 'completed') {
+        const update = {
+            imageData: apiStatus.result,
+            drawioXml: apiStatus.drawioXml,
+            svgData: apiStatus.svgData,
+            code: apiStatus.code,
+            status: 'completed',
+            progress: 100,
+            statusMessage: null
+        };
+        return Diagram.findByIdAndUpdate(diagram._id, update, { new: true });
+    }
+
+    if (apiStatus.status === 'failed') {
+        return Diagram.findByIdAndUpdate(diagram._id,
+            { status: 'failed', error: apiStatus.error || 'Generation failed' }, { new: true });
+    }
+
+    // Still queued / deferred / generating — sync status + progress for the UI.
+    const mappedStatus = apiStatus.status === 'deferred' ? 'deferred' : 'generating';
+    return Diagram.findByIdAndUpdate(diagram._id, {
+        status: mappedStatus,
+        progress: (typeof apiStatus.progress === 'number') ? apiStatus.progress : diagram.progress,
+        statusMessage: apiStatus.message || diagram.statusMessage
+    }, { new: true });
 }
 
 // Check Diagram Status (API) - FIXED VERSION
@@ -240,11 +277,14 @@ router.get('/status/:diagramId', ensureAuthenticated, async (req, res) => {
 
     if (!diagram) {
       console.log('   ❌ Diagram not found');
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Diagram not found' 
+      return res.status(404).json({
+        success: false,
+        message: 'Diagram not found'
       });
     }
+
+    // Reconcile with the async API (pulls in completed/failed/progress, including overnight runs)
+    diagram = await reconcileDiagram(diagram);
 
     console.log('   ✅ Diagram found:', diagram._id);
     console.log('   status:', diagram.status);
@@ -255,6 +295,9 @@ router.get('/status/:diagramId', ensureAuthenticated, async (req, res) => {
     res.json({
       success: true,
       status: diagram.status,
+      deferred: diagram.status === 'deferred',
+      progress: typeof diagram.progress === 'number' ? diagram.progress : 0,
+      message: diagram.statusMessage || null,
       diagram: diagram.status === 'completed' ? {
         id: diagram._id,
         title: diagram.title,
