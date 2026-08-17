@@ -62,12 +62,24 @@ const DiagramSchema = new mongoose.Schema({
     type: String,
     default: null
   },
+  apiRequestId: {           // the diagram API's internal request id (for status reconciliation)
+    type: String,
+    default: null
+  },
   status: {
     type: String,
-    enum: ['generating', 'completed', 'failed'],
+    enum: ['generating', 'deferred', 'completed', 'failed'],
     default: 'generating'
   },
+  progress: {
+    type: Number,
+    default: 0
+  },
   error: {
+    type: String,
+    default: null
+  },
+  statusMessage: {
     type: String,
     default: null
   },

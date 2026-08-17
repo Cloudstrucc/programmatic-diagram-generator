@@ -465,6 +465,13 @@ const TEMPLATES = {
     quality: 'enterprise',
     prompt: `Power Platform Customer Managed Keys architecture with Entra ID, Managed Identity, Key Vault, Power Apps, Power Automate, Dataverse`,
   },
+  'power-platform-dependencies': {
+    name: 'Power Platform Azure & M365 Dependencies',
+    description: 'Azure subscription and Microsoft 365 services supporting a Power Platform deployment',
+    style: 'azure',
+    quality: 'enterprise',
+    prompt: `Power Platform Azure and Microsoft 365 dependency map. Show a central Power Platform SaaS core (Dataverse, Power Apps, Power Automate, Power Pages, Copilot Studio) supported by an Azure subscription (Microsoft.PowerPlatform resource provider registered) grouped into four clusters: Observability (Log Analytics, Application Insights, Microsoft Sentinel); Data and keys (Key Vault for customer-managed keys, ADLS Gen2 storage, Synapse or Fabric); Integration (Service Bus / Event Grid, Azure Functions / Logic Apps, API Management); Edge and AI (Front Door + WAF, Azure DNS, Azure OpenAI / AI Search). Identity plane: on-premises AD DS to Entra Connect to Microsoft Entra ID (security groups, app registrations, managed identities, Conditional Access, PIM, External ID) securing access to Dataverse. Governance plane: Microsoft Purview (unified audit log, DLP for Dataverse, data map, sensitivity labels, retention) observes and governs Dataverse, which integrates outward into Microsoft 365 services (Exchange Online server-side sync, SharePoint Online document management, Microsoft Teams, Defender for Cloud Apps, Intune device compliance)`,
+  },
   'azure-landing-zone': {
     name: 'Azure Landing Zone',
     description: 'Enterprise-scale Azure landing zone',

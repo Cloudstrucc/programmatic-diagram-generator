@@ -33,5 +33,23 @@ module.exports = {
   anthropic: {
     apiKey: process.env.ANTHROPIC_API_KEY,
     model: process.env.CLAUDE_MODEL || 'claude-sonnet-4-20250514'
+  },
+
+  // Generation window: protect the day-to-day site during business hours.
+  // Generation is paused between businessStart and businessEnd (local `timezone`)
+  // and runs overnight; an admin override can temporarily re-open it.
+  // Ottawa/Ontario => America/Toronto (Eastern; DST handled automatically).
+  generation: {
+    enabled: (process.env.GENERATION_WINDOW_ENABLED || 'true') !== 'false',
+    businessStart: process.env.GENERATION_BUSINESS_START || '07:00',
+    businessEnd: process.env.GENERATION_BUSINESS_END || '19:00',
+    timezone: process.env.GENERATION_TZ || 'America/Toronto',
+    settingsCollection: 'settings',
+    maxOverrideMinutes: parseInt(process.env.GENERATION_MAX_OVERRIDE_MIN || '720', 10)
+  },
+
+  // Admin controls (override command / admin endpoints). No key set => admin API disabled.
+  admin: {
+    key: process.env.ADMIN_KEY || null
   }
 };

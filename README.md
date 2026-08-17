@@ -118,6 +118,7 @@ npm start
 ### Microsoft 365 & Azure
 - `m365-cmk` - Microsoft 365 Customer Managed Keys
 - `power-platform-cmk` - Power Platform Customer Managed Keys
+- `power-platform-dependencies` - Power Platform Azure & M365 dependency map
 - `azure-landing-zone` - Enterprise Azure Landing Zone
 - `zero-trust` - Zero Trust Security Architecture
 
@@ -245,6 +246,7 @@ programmatic-diagram-generator/
 - [Installation Guide](./scripts/README.md)
 
 ### References
+- [Architecture Reference Gallery](./docs/examples-gallery.html) — visual gallery of reference architectures (Azure, AWS, GCP, Kubernetes, Zero Trust, CI/CD, C4), with deployable Bicep for the Azure examples ([PDF](./docs/examples-gallery.pdf))
 - [Complete Examples](./docs/examples.md)
 - [Style Reference Guide](./docs/Complete-Style-Reference-Guide.md)
 - [Icon Reference](./docs/icon-reference.md)

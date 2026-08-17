@@ -18,10 +18,60 @@ class QueueManager extends EventEmitter {
         this.processing = false;
         this.currentRequest = null;
         this.wsClients = new Map();
+        this.generationWindow = null;   // optional business-hours gate
+        this._scheduler = null;
+        this._lastAllowed = null;
     }
 
     setWebSocketServer(wss) {
         this.wss = wss;
+    }
+
+    /** Attach a GenerationWindow to pause processing during business hours. */
+    setGenerationWindow(generationWindow) {
+        this.generationWindow = generationWindow;
+    }
+
+    /** May the queue process right now? No window attached => always allowed. */
+    async canProcessNow() {
+        if (!this.generationWindow) return true;
+        try {
+            return await this.generationWindow.isProcessingAllowed();
+        } catch (err) {
+            // isProcessingAllowed already fails closed during business hours; a throw here
+            // is unexpected — pause to be safe.
+            console.error('⚠️  canProcessNow check failed; pausing:', err.message);
+            return false;
+        }
+    }
+
+    /**
+     * Poll the window state every `intervalMs`. When it flips OPEN, drain any deferred
+     * requests; log transitions. Idempotent — a second call is a no-op.
+     */
+    startScheduler(intervalMs = 60000) {
+        if (this._scheduler || !this.generationWindow) return;
+        this._scheduler = setInterval(async () => {
+            const allowed = await this.canProcessNow();
+            if (allowed !== this._lastAllowed) {
+                console.log(allowed
+                    ? '▶️  Generation window OPEN — processing resumes.'
+                    : '⏸️  Generation window CLOSED — new work deferred to overnight.');
+                this._lastAllowed = allowed;
+            }
+            if (allowed && this.queue.length > 0 && !this.processing) {
+                this.processQueue();
+            }
+        }, intervalMs);
+        if (this._scheduler.unref) this._scheduler.unref();
+        console.log(`✓ Generation-window scheduler started (every ${Math.round(intervalMs / 1000)}s)`);
+    }
+
+    stopScheduler() {
+        if (this._scheduler) {
+            clearInterval(this._scheduler);
+            this._scheduler = null;
+        }
     }
 
     broadcastUpdate(requestId, update) {
@@ -47,19 +97,25 @@ class QueueManager extends EventEmitter {
             timestamp: new Date()
         };
         
+        const allowed = await this.canProcessNow();
+        request.deferred = !allowed;
+
         this.queue.push(request);
-        
+
+        // Persist the full payload so a deferred request survives an API restart.
+        await this.persistRequest(request, allowed ? 'queued' : 'deferred');
+
         console.log(`✓ Enqueued: ${request.requestId}`);
         console.log(`  Type: ${request.diagramType}`);
         console.log(`  Format: ${request.format}, Style: ${request.style}`);
         if (request.diagramType === 'python') {
             console.log(`  Quality: ${request.quality}, DrawioNative: ${request.drawioNative}`);
         }
-        console.log(`  Queue length: ${this.queue.length}`);
-        
+        console.log(`  Queue length: ${this.queue.length}${request.deferred ? ' (deferred — business hours)' : ''}`);
+
         this.emit('enqueued', request);
-        
-        if (!this.processing) {
+
+        if (allowed && !this.processing) {
             this.processQueue();
         }
 
@@ -68,8 +124,26 @@ class QueueManager extends EventEmitter {
             requestId: request.requestId,
             position: this.queue.length,
             estimatedWaitTime: this.queue.length * 30,
-            status: 'queued'
+            status: request.deferred ? 'deferred' : 'queued',
+            deferred: request.deferred,
+            message: request.deferred && this.generationWindow
+                ? this.generationWindow.deferMessage()
+                : 'Your request has been queued for processing.'
         };
+    }
+
+    /** Upsert a request's payload + status into the queue collection (restart-safe). */
+    async persistRequest(request, status) {
+        if (!this.db) return;
+        try {
+            await this.db.collection('queue').updateOne(
+                { requestId: request.requestId },
+                { $set: { ...request, status, updatedAt: new Date() } },
+                { upsert: true }
+            );
+        } catch (error) {
+            console.error('Enqueue persist error:', error.message);
+        }
     }
 
     async processQueue() {
@@ -77,9 +151,21 @@ class QueueManager extends EventEmitter {
             return;
         }
 
+        // Business-hours gate: leave everything queued until the window opens.
+        if (!(await this.canProcessNow())) {
+            console.log(`⏸️  Generation paused (business hours) — ${this.queue.length} request(s) deferred.`);
+            return;
+        }
+
         this.processing = true;
 
         while (this.queue.length > 0) {
+            // Stop if the window closed mid-drain (e.g. an override expired at 07:00).
+            if (!(await this.canProcessNow())) {
+                console.log(`⏸️  Window closed mid-drain — pausing with ${this.queue.length} request(s) still queued.`);
+                break;
+            }
+
             const request = this.queue.shift();
             this.currentRequest = request;
 
@@ -152,6 +238,7 @@ class QueueManager extends EventEmitter {
                 result: result.imageData,
                 drawioXml: result.drawioXml,
                 svgData: result.svgData,
+                code: result.code || result.python_code,
                 metadata: result.metadata,
                 userId,
                 completedAt: new Date()
@@ -324,7 +411,7 @@ class QueueManager extends EventEmitter {
         }
     }
 
-    async updateRequestStatus(requestId, status, data) {
+    async updateRequestStatus(requestId, status, data = {}) {
         const update = {
             requestId,
             status,
@@ -332,7 +419,25 @@ class QueueManager extends EventEmitter {
             ...data
         };
 
-        // Redis disabled - using MongoDB only
+        // Persist lightweight status/progress so HTTP pollers (e.g. the webapp) see live
+        // progress, not just the final result. Result payloads are saved separately.
+        if (this.db) {
+            try {
+                await this.db.collection('queue').updateOne(
+                    { requestId },
+                    { $set: {
+                        status,
+                        message: data.message || null,
+                        progress: (typeof data.progress === 'number') ? data.progress : null,
+                        updatedAt: new Date()
+                    } },
+                    { upsert: true }
+                );
+            } catch (error) {
+                console.error('Status persist error:', error.message);
+            }
+        }
+
         this.broadcastUpdate(requestId, update);
         return update;
     }
@@ -351,6 +456,7 @@ class QueueManager extends EventEmitter {
                         result: data.result,
                         drawioXml: data.drawioXml,  // NEW: Save Draw.io XML
                         svgData: data.svgData,      // NEW: Save SVG data
+                        code: data.code,            // NEW: Save generated code
                         error: data.error,
                         metadata: data.metadata,
                         completedAt: data.completedAt,
@@ -377,9 +483,13 @@ class QueueManager extends EventEmitter {
                     return {
                         requestId: dbData.requestId,
                         status: dbData.status,
+                        progress: (typeof dbData.progress === 'number') ? dbData.progress : null,
+                        message: dbData.message || null,
+                        deferred: dbData.status === 'deferred',
                         result: dbData.result,
                         drawioXml: dbData.drawioXml,  // NEW: Return Draw.io XML
                         svgData: dbData.svgData,      // NEW: Return SVG data
+                        code: dbData.code,
                         error: dbData.error,
                         completedAt: dbData.completedAt,
                         position: 0
@@ -440,7 +550,42 @@ class QueueManager extends EventEmitter {
     }
 
     async restoreQueue() {
-        console.log('Queue restored');
+        if (!this.db) {
+            console.log('Queue restore skipped (no db)');
+            return;
+        }
+        try {
+            const pending = await this.db.collection('queue')
+                .find({ status: { $in: ['queued', 'deferred', 'generating'] } })
+                .sort({ timestamp: 1 })
+                .toArray();
+
+            for (const doc of pending) {
+                this.queue.push({
+                    requestId: doc.requestId,
+                    userId: doc.userId,
+                    userTier: doc.userTier,
+                    prompt: doc.prompt,
+                    format: doc.format || 'graphviz',
+                    diagramType: doc.diagramType || 'python',
+                    templateType: doc.templateType,
+                    style: doc.style || 'azure',
+                    quality: doc.quality || 'standard',
+                    outputFormat: doc.outputFormat || 'png',
+                    drawioNative: doc.drawioNative || false,
+                    timestamp: doc.timestamp || new Date(),
+                    deferred: doc.status === 'deferred'
+                });
+            }
+
+            console.log(`Queue restored: ${this.queue.length} pending request(s)`);
+
+            if (this.queue.length > 0 && await this.canProcessNow()) {
+                this.processQueue();
+            }
+        } catch (error) {
+            console.error('Queue restore error:', error.message);
+        }
     }
 
     stopProcessing() {

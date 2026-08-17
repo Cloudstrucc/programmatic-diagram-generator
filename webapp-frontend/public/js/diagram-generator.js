@@ -1,176 +1,208 @@
-// diagram-generator.js - Diagram Generator with Patient Polling
+// diagram-generator.js — async-aware generation with a modern progress indicator.
+// Flow: POST /diagrams/generate enqueues on the API (returns fast). If the request is
+// deferred by the business-hours window, we show an overnight banner and stop. Otherwise we
+// poll /diagrams/status/:diagramId (which reconciles results back from the async API) and
+// drive a progress bar + step stepper until completed / failed.
 
-document.addEventListener('DOMContentLoaded', function() {
+document.addEventListener('DOMContentLoaded', function () {
     const form = document.getElementById('generator-form');
-    const statusArea = document.getElementById('status-area');
-    const statusText = document.getElementById('status-text');
-
     if (!form) return;
 
-    form.addEventListener('submit', async function(e) {
+    const statusArea = document.getElementById('status-area');
+    const card = document.getElementById('progress-card');
+    const statusText = document.getElementById('status-text');
+    const titleEl = document.getElementById('gen-title');
+    const pctEl = document.getElementById('gen-pct');
+    const fillEl = document.getElementById('gen-fill');
+    const stepsEl = document.getElementById('gen-steps');
+    const extraEl = document.getElementById('gen-extra');
+    const spinnerEl = document.getElementById('gen-spinner');
+
+    let displayed = 0;      // smoothed % shown to the user
+    let creepTimer = null;
+
+    // ---- UI helpers -------------------------------------------------------
+    function resetCard() {
+        card.className = 'gen-progress';
+        fillEl.classList.add('gen-progress__fill--indeterminate');
+        extraEl.style.display = 'none';
+        extraEl.innerHTML = '';
+        spinnerEl.style.display = '';
+        displayed = 0;
+        setPct(0);
+        setStep('queued');
+    }
+    function setPct(pct) {
+        displayed = Math.max(0, Math.min(100, pct));
+        fillEl.classList.remove('gen-progress__fill--indeterminate');
+        fillEl.style.width = displayed + '%';
+        pctEl.textContent = Math.round(displayed) + '%';
+    }
+    function setStep(name) {
+        const order = ['queued', 'generating', 'rendering', 'done'];
+        const idx = order.indexOf(name);
+        stepsEl.querySelectorAll('li').forEach((li) => {
+            const i = order.indexOf(li.getAttribute('data-step'));
+            li.classList.remove('is-active', 'is-done');
+            if (i < idx) li.classList.add('is-done');
+            else if (i === idx) li.classList.add(name === 'done' ? 'is-done' : 'is-active');
+        });
+    }
+    function stepForPct(p) {
+        if (p >= 100) return 'done';
+        if (p >= 80) return 'rendering';
+        if (p >= 15) return 'generating';
+        return 'queued';
+    }
+    function stopCreep() { if (creepTimer) { clearInterval(creepTimer); creepTimer = null; } }
+
+    // Gentle forward creep toward a ceiling so the bar feels alive between server updates
+    // (the Python render is a single step, so real granular progress isn't available).
+    function startCreep() {
+        stopCreep();
+        creepTimer = setInterval(() => {
+            const ceiling = 92;
+            if (displayed < ceiling) {
+                const step = Math.max(0.3, (ceiling - displayed) * 0.04);
+                setPct(displayed + step);
+                setStep(stepForPct(displayed));
+            }
+        }, 700);
+    }
+
+    function showDeferred(message) {
+        stopCreep();
+        card.className = 'gen-progress gen-progress--deferred';
+        titleEl.textContent = 'Queued for after hours';
+        statusText.textContent = message || 'Generation is paused during business hours; your diagram will run overnight.';
+        fillEl.classList.remove('gen-progress__fill--indeterminate');
+        fillEl.style.width = '100%';
+        pctEl.textContent = '⏸';
+        setStep('queued');
+        extraEl.style.display = 'block';
+        extraEl.innerHTML = '<a href="/diagrams/my-diagrams" class="btn btn-outline-secondary btn-sm">'
+            + '<i class="bi bi-clock-history me-1"></i>View in My Diagrams</a>';
+        enableSubmit();
+    }
+    function showError(msg) {
+        stopCreep();
+        card.className = 'gen-progress gen-progress--error';
+        spinnerEl.style.display = 'none';
+        titleEl.textContent = 'Generation failed';
+        statusText.textContent = msg;
+        pctEl.textContent = '';
+        fillEl.style.width = '0%';
+        enableSubmit();
+    }
+    function showDone() {
+        stopCreep();
+        card.className = 'gen-progress gen-progress--done';
+        titleEl.textContent = 'Your diagram is ready!';
+        statusText.textContent = 'Redirecting…';
+        setPct(100);
+        setStep('done');
+    }
+    function enableSubmit() {
+        const b = form.querySelector('button[type="submit"]');
+        if (b) b.disabled = false;
+    }
+
+    // ---- submit -----------------------------------------------------------
+    form.addEventListener('submit', async function (e) {
         e.preventDefault();
 
         const drawioNativeCheckbox = document.getElementById('drawioNative');
-        const drawioNativeValue = drawioNativeCheckbox ? drawioNativeCheckbox.checked : false;
-
         const formData = {
             title: document.getElementById('title').value,
             prompt: document.getElementById('prompt').value,
-            diagramType: 'python',  // For database (always python)
-            format: document.getElementById('diagramFormat').value,  // For API (graphviz or graphviz-dot)
+            diagramType: 'python',
+            format: document.getElementById('diagramFormat').value,
             style: document.getElementById('style').value,
             quality: document.getElementById('quality').value,
-            drawioNative: drawioNativeValue
+            drawioNative: drawioNativeCheckbox ? drawioNativeCheckbox.checked : false
         };
 
-        // DEBUG LOGGING
-        console.log('=== FORM SUBMISSION DEBUG ===');
-        console.log('Form Data:', formData);
-        console.log('drawioNative checkbox element:', drawioNativeCheckbox);
-        console.log('drawioNative value:', drawioNativeValue);
-        console.log('============================');
-
-        // Show status
         statusArea.style.display = 'block';
-        statusText.textContent = 'Submitting request...';
-
-        // Disable form
+        resetCard();
+        titleEl.textContent = 'Generating your diagram…';
+        statusText.textContent = 'Submitting request…';
         const submitButton = form.querySelector('button[type="submit"]');
         submitButton.disabled = true;
 
         try {
-            // Submit generation request
-            console.log('🚀 Sending request to /diagrams/generate');
             const response = await fetch('/diagrams/generate', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(formData)
             });
-
             const result = await response.json();
-            console.log('📥 Response from server:', result);
+            if (!result.success) throw new Error(result.message || 'Failed to generate diagram');
 
-            if (!result.success) {
-                throw new Error(result.message || 'Failed to generate diagram');
+            if (result.deferred) {
+                showDeferred(result.message);
+                return;
             }
 
-            const diagramId = result.diagramId;
-            const requestId = result.requestId;
-            
-            console.log('✅ Diagram created with ID:', diagramId);
-            console.log('✅ Request ID:', requestId);
-            
-            statusText.textContent = '🎨 Your diagram is being created... This usually takes 15-30 seconds.';
-
-            // Poll for status using requestId (up to 2 minutes)
-            await pollDiagramStatus(diagramId, requestId);
+            setPct(8);
+            setStep('generating');
+            statusText.textContent = 'Claude is designing your architecture…';
+            startCreep();
+            await pollDiagramStatus(result.diagramId);
 
         } catch (error) {
             console.error('❌ Error:', error);
-            statusArea.innerHTML = `
-                <div class="alert alert-danger">
-                    <i class="bi bi-exclamation-triangle me-2"></i>
-                    <strong>Error:</strong> ${error.message}
-                </div>
-            `;
-            submitButton.disabled = false;
+            showError(error.message);
         }
     });
 
-    async function pollDiagramStatus(diagramId, requestId) {
-        const maxAttempts = 60; // 60 attempts x 2 seconds = 2 minutes
+    // ---- poll -------------------------------------------------------------
+    async function pollDiagramStatus(diagramId) {
+        const maxAttempts = 150;   // 150 × 2s = 5 minutes
         let attempts = 0;
         const startTime = Date.now();
-
-        // Wait 3 seconds before first check to give API time to save
-        await new Promise(resolve => setTimeout(resolve, 3000));
+        await new Promise((r) => setTimeout(r, 2000));
 
         const poll = async () => {
             if (attempts >= maxAttempts) {
-                throw new Error('The diagram is taking longer than expected. Please check "My Diagrams" in a few moments.');
+                showError('This is taking longer than expected. It will keep running — check "My Diagrams" shortly.');
+                return;
             }
-
             attempts++;
             const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
+            let result;
             try {
-                const response = await fetch(`/diagrams/status/${requestId}`);
-                
-                // Handle 404 gracefully - diagram might not be saved yet
-                if (response.status === 404) {
-                    console.log(`⏳ Status check ${attempts}: Not ready yet (404)`);
-                    statusText.textContent = `⏳ Preparing your diagram... (${elapsed}s)`;
-                    setTimeout(poll, 2000);
-                    return;
-                }
-
-                const result = await response.json();
-                console.log(`📊 Status check ${attempts}:`, result.status);
-
-                if (result.status === 'completed') {
-                    // Success!
-                    console.log('✅ Diagram completed! Redirecting to view page...');
-                    statusArea.innerHTML = `
-                        <div class="alert alert-success">
-                            <i class="bi bi-check-circle me-2"></i>
-                            <strong>Success!</strong> Your diagram is ready!
-                            <br><small class="mt-1 d-block">Download as PNG or Draw.io XML on the next page</small>
-                        </div>
-                    `;
-
-                    // Redirect to view page using diagramId
-                    setTimeout(() => {
-                        window.location.href = `/diagrams/view/${diagramId}`;
-                    }, 1000);
-
-                } else if (result.status === 'failed') {
-                    // Enhanced error message with context
-                    let errorMsg = result.error || result.message || 'Diagram generation failed';
-                    
-                    console.error('❌ Diagram generation failed:', errorMsg);
-                    
-                    // Provide helpful context based on error type
-                    if (errorMsg.includes('Import error') || errorMsg.includes('cannot import')) {
-                        errorMsg += '. This might be a temporary issue - please try again or contact support.';
-                    }
-                    
-                    throw new Error(errorMsg);
-
-                } else {
-                    // Still generating - show friendly progress message
-                    let message = '';
-                    if (elapsed < 10) {
-                        message = '🎨 Generating your diagram...';
-                    } else if (elapsed < 30) {
-                        message = `⚙️ Claude is designing your architecture... (${elapsed}s)`;
-                    } else if (elapsed < 60) {
-                        message = `🔧 Almost there, finalizing details... (${elapsed}s)`;
-                    } else {
-                        message = `⏰ Still working on it... (${elapsed}s) - Complex diagrams take longer!`;
-                    }
-                    
-                    const position = result.position || 0;
-                    if (position > 0) {
-                        message += ` | Position in queue: ${position}`;
-                    }
-                    
-                    statusText.textContent = message;
-
-                    // Poll again after 2 seconds
-                    setTimeout(poll, 2000);
-                }
-
-            } catch (error) {
-                // If it's just a status check error and we haven't timed out, keep trying
-                if (attempts < maxAttempts && error.message.includes('Status check failed')) {
-                    statusText.textContent = `⏳ Checking status... (${elapsed}s)`;
-                    setTimeout(poll, 2000);
-                } else {
-                    throw error;
-                }
+                const response = await fetch(`/diagrams/status/${diagramId}`);
+                if (response.status === 404) { setTimeout(poll, 2000); return; }
+                result = await response.json();
+            } catch (err) {
+                setTimeout(poll, 2000);
+                return;
             }
+
+            if (result.status === 'completed') {
+                showDone();
+                setTimeout(() => { window.location.href = `/diagrams/view/${diagramId}`; }, 900);
+                return;
+            }
+            if (result.status === 'failed') {
+                showError(result.error || result.message || 'Diagram generation failed');
+                return;
+            }
+            if (result.status === 'deferred') {
+                showDeferred(result.message);
+                return;
+            }
+
+            // still generating — honor real progress if the API reported a higher number
+            if (typeof result.progress === 'number' && result.progress > displayed) {
+                setPct(result.progress);
+                setStep(stepForPct(displayed));
+            }
+            statusText.textContent = elapsed < 25
+                ? `Claude is designing your architecture… (${elapsed}s)`
+                : `Rendering your diagram… (${elapsed}s)`;
+            setTimeout(poll, 2000);
         };
 
         await poll();

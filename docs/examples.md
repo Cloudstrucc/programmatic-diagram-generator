@@ -1,5 +1,9 @@
 # AI Diagram Generator v6.1 - Complete Examples
 
+> 📐 **See also:** the [Architecture Reference Gallery](./examples-gallery.html) — a visual gallery of
+> reference architectures with Fluent-style icons and deployable Bicep for the Azure examples
+> (also available as a [PDF](./examples-gallery.pdf)).
+
 ## 🎨 Draw.io Examples (Editable XML)
 
 ### Azure Examples

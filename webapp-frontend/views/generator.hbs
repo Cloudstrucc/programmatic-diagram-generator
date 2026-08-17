@@ -180,14 +180,25 @@
                         </form>
 
                         <div id="status-area" class="mt-4" style="display: none;">
-                            <div class="alert alert-info">
-                                <div class="d-flex align-items-center">
-                                    <div class="spinner-border spinner-border-sm me-3" role="status"></div>
-                                    <div>
-                                        <strong>Generating your diagram...</strong>
-                                        <p class="mb-0 small" id="status-text">Please wait...</p>
+                            <div id="progress-card" class="gen-progress">
+                                <div class="gen-progress__head">
+                                    <span class="gen-progress__spinner" id="gen-spinner"></span>
+                                    <div class="gen-progress__headtext">
+                                        <strong id="gen-title">Generating your diagram…</strong>
+                                        <span class="gen-progress__sub" id="status-text">Submitting request…</span>
                                     </div>
+                                    <span class="gen-progress__pct" id="gen-pct">0%</span>
                                 </div>
+                                <div class="gen-progress__bar">
+                                    <div class="gen-progress__fill gen-progress__fill--indeterminate" id="gen-fill"></div>
+                                </div>
+                                <ol class="gen-steps" id="gen-steps">
+                                    <li data-step="queued"><span class="dot"></span>Queued</li>
+                                    <li data-step="generating"><span class="dot"></span>Generating</li>
+                                    <li data-step="rendering"><span class="dot"></span>Rendering</li>
+                                    <li data-step="done"><span class="dot"></span>Done</li>
+                                </ol>
+                                <div id="gen-extra" class="gen-progress__link" style="display:none;"></div>
                             </div>
                         </div>
                     </div>
